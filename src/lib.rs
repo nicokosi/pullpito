@@ -4,8 +4,10 @@ use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::io;
 use std::sync::mpsc;
+use std::time::SystemTime;
 
 use crate::github_events::{Action, RawEvent, Type, github_events};
+use chrono::{DateTime, TimeDelta, Utc};
 
 pub mod github_events;
 
@@ -15,12 +17,16 @@ pub struct Config {
     pub token: Option<String>,
 }
 
-fn config_from_args(args: impl IntoIterator<Item = OsString>) -> Result<Config, String> {
+fn config_from_args(
+    args: impl IntoIterator<Item = OsString>,
+    now: DateTime<Utc>,
+) -> Result<(Config, DateTime<Utc>), String> {
     let mut args = args.into_iter();
     args.next();
 
     let mut repos = Vec::new();
     let mut token = None;
+    let mut since = None;
     while let Some(argument) = args.next() {
         let argument = argument
             .into_string()
@@ -38,6 +44,13 @@ fn config_from_args(args: impl IntoIterator<Item = OsString>) -> Result<Config, 
             "--token" | "-t" => {
                 token = Some(option_value(option, inline_value, &mut args)?);
             }
+            "--since" | "--since-days" | "--since-weeks" => {
+                if since.is_some() {
+                    return Err("specify only one of --since, --since-days or --since-weeks".into());
+                }
+                let value = option_value(option, inline_value, &mut args)?;
+                since = Some(parse_since(option, &value, now)?);
+            }
             _ => return Err(format!("unknown argument: {argument}")),
         }
     }
@@ -46,7 +59,36 @@ fn config_from_args(args: impl IntoIterator<Item = OsString>) -> Result<Config, 
         return Err("at least one --repository (-r) is required".to_owned());
     }
 
-    Ok(Config { repos, token })
+    Ok((
+        Config { repos, token },
+        since.unwrap_or_else(|| now - TimeDelta::weeks(1)),
+    ))
+}
+
+fn parse_since(option: &str, value: &str, now: DateTime<Utc>) -> Result<DateTime<Utc>, String> {
+    if option == "--since" {
+        return DateTime::parse_from_rfc3339(value)
+            .or_else(|_| DateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S%z"))
+            .map(|date| date.to_utc())
+            .map_err(|_| {
+                "expected a timestamp with a time zone for --since, e.g. 2024-01-01T00:00:00Z"
+                    .into()
+            });
+    }
+
+    let count = value
+        .parse::<u32>()
+        .ok()
+        .filter(|&n| n > 0)
+        .ok_or_else(|| format!("{option} requires a positive integer"))?;
+    let duration = if option == "--since-weeks" {
+        TimeDelta::try_weeks(i64::from(count))
+    } else {
+        TimeDelta::try_days(i64::from(count))
+    };
+    duration
+        .and_then(|d| now.checked_sub_signed(d))
+        .ok_or_else(|| format!("value for {option} is too large"))
 }
 
 fn option_value(
@@ -87,7 +129,9 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<(), Box<dyn Error
         println!("pullpito {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
-    let config = config_from_args(args).map_err(io::Error::other)?;
+    // Use the same cutoff for every repository, including slow requests.
+    let now = DateTime::from(SystemTime::now());
+    let (config, since) = config_from_args(args, now).map_err(io::Error::other)?;
     let (sender, receiver) = mpsc::channel();
     let number_of_repos = config.repos.len();
 
@@ -96,7 +140,7 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<(), Box<dyn Error
             let sender = sender.clone();
             let token = config.token.as_deref();
             scope.spawn(move || {
-                let result = github_events(&repo, token).map(|events| RepoEvents {
+                let result = github_events(&repo, token, since, now).map(|events| RepoEvents {
                     repo,
                     events_per_author: events_per_author(events),
                 });
@@ -119,10 +163,13 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<(), Box<dyn Error
 fn print_help() {
     println!(
         "Pullpito 🐙 {}\nDisplay simple counters for GitHub Pull Requests\n\n\
-         Usage: pullpito --repository <ORG/REPO>... [--token <TOKEN>]\n\n\
+         Usage: pullpito --repository <ORG/REPO>... [--token <TOKEN>] [--since <TIME> | --since-days <N> | --since-weeks <N>]\n\n\
          Options:\n  \
          -r, --repository <ORG/REPO>  GitHub repository (repeatable)\n  \
          -t, --token <TOKEN>          GitHub token for private repositories\n  \
+         --since <TIME>               Include events at or after an RFC 3339 timestamp\n  \
+         --since-days <N>             Include the last N days\n  \
+         --since-weeks <N>            Include the last N weeks (default 1)\n  \
          -h, --help                   Print help\n  \
          -V, --version                Print version",
         env!("CARGO_PKG_VERSION")
@@ -185,6 +232,7 @@ fn print_pull_request_events_per_author(
 
 #[cfg(test)]
 mod tests {
+    use chrono::{DateTime, Utc};
     use std::collections::HashMap;
 
     use crate::github_events::{Action, Actor, Payload, RawEvent, Type};
@@ -192,15 +240,19 @@ mod tests {
 
     #[test]
     fn parse_repeated_repositories_and_token() {
-        let config = config_from_args([
-            "pullpito".into(),
-            "--repository".into(),
-            "org/one".into(),
-            "-r".into(),
-            "org/two".into(),
-            "--token=secret".into(),
-        ])
+        let (config, since) = config_from_args(
+            [
+                "pullpito".into(),
+                "--repository".into(),
+                "org/one".into(),
+                "-r".into(),
+                "org/two".into(),
+                "--token=secret".into(),
+            ],
+            now(),
+        )
         .unwrap();
+        assert_eq!(since.to_rfc3339(), "2024-02-23T12:00:00+00:00");
         assert_eq!(
             config,
             Config {
@@ -212,7 +264,50 @@ mod tests {
 
     #[test]
     fn rejects_missing_repository() {
-        assert!(config_from_args(["pullpito".into()]).is_err());
+        assert!(config_from_args(["pullpito".into()], now()).is_err());
+    }
+
+    fn now() -> DateTime<Utc> {
+        "2024-03-01T12:00:00Z".parse().unwrap()
+    }
+
+    #[test]
+    fn accepts_relative_and_absolute_cutoffs() {
+        for (args, expected) in [
+            (vec!["--since-days", "1"], "2024-02-29T12:00:00Z"),
+            (vec!["--since-weeks=2"], "2024-02-16T12:00:00Z"),
+            (
+                vec!["--since", "2024-03-01T14:00:00+0200"],
+                "2024-03-01T12:00:00Z",
+            ),
+            (vec!["--since=2024-03-01T12:00:00Z"], "2024-03-01T12:00:00Z"),
+        ] {
+            let args = ["pullpito", "-r", "org/repo"]
+                .into_iter()
+                .chain(args)
+                .map(Into::into);
+            let (_, since) = config_from_args(args, now()).unwrap();
+            assert_eq!(since, expected.parse::<DateTime<Utc>>().unwrap());
+        }
+    }
+
+    #[test]
+    fn rejects_ambiguous_or_invalid_cutoffs() {
+        for args in [
+            vec!["--since", "2024-03-02"],
+            vec!["--since-days=0"],
+            vec!["--since-weeks", "-1"],
+            vec!["--since-days", "1.5"],
+            vec!["--since-weeks=4294967295"],
+            vec!["--since-days=1", "--since-weeks=2"],
+            vec!["--since"],
+        ] {
+            let args = ["pullpito", "-r", "org/repo"]
+                .into_iter()
+                .chain(args)
+                .map(Into::into);
+            assert!(config_from_args(args, now()).is_err());
+        }
     }
 
     #[test]
