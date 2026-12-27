@@ -30,6 +30,22 @@ For a **private** GitHub repository, run `cargo run -- --repository $org/$repo -
 
 For **several** GitHub repositories, use several `repository` arguments: `cargo run -- --repository $repo1 --repository $repo2`.
 
+By default, counts cover the last week. Use one of these options to change
+the start of the interval for all requested repositories. Events at the
+cutoff are included. Days are 24-hour periods and weeks are seven days.
+
+```sh
+cargo run -- -r python/peps --since-days 3
+cargo run -- -r python/peps --since-weeks 2
+cargo run -- -r python/peps --since 2024-03-01T12:00:00Z
+```
+
+Use a timestamp with a time zone for `--since`. Both `+02:00` and `+0200`
+offsets are accepted. The [GitHub Events API](https://docs.github.com/en/rest/activity/events)
+returns at most 300 events per repository from the last 30 days, including
+non-PR activity. Pullpito warns on stderr if all 300 events fall in the
+requested interval or the interval extends past 30 days.
+
 For more information, run `cargo run -- --help`.
 
 ## Install
